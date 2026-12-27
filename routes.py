@@ -7,6 +7,8 @@ Params are validated by the same marshmallow schemas the hosted API uses
 pasted threads.com link."""
 import json
 import logging
+from pathlib import Path
+import traceback
 
 from bottle import request, response, route
 
@@ -14,6 +16,17 @@ from schema_fields import load_query
 from threads import discovery, posts, schemas, users
 from threads.fetch import ThreadsBadRequest, ThreadsNotFound
 
+
+def exception_locations(error):
+    """Report exception types and code locations without local variables."""
+    parts, seen = [], set()
+    while error is not None and id(error) not in seen and len(parts) < 6:
+        seen.add(id(error))
+        frames = traceback.extract_tb(error.__traceback__)[-8:]
+        locations = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames)
+        parts.append(f"{type(error).__name__} [{locations}]")
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return " <- ".join(parts)
 
 def json_response(data, status=200):
     response.status = status
@@ -48,6 +61,7 @@ def call(label, schema, fn):
         else:
             detail = "details available in the HTTP response"
         logging.getLogger(__name__).warning('Threads endpoint %s failed (%s): %s', label, type(e).__name__, detail)
+        logging.getLogger(__name__).warning('Exception locations for %s: %s', label, exception_locations(e))
         return json_response({"error": f"threads {label} failed: {e}"}, 500)
 
 

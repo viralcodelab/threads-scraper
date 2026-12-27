@@ -6,6 +6,7 @@ Params are validated by the same marshmallow schemas the hosted API uses
 (threads/schemas.py): `user`, `post` and `tag` each accept a bare value or a
 pasted threads.com link."""
 import json
+import logging
 
 from bottle import request, response, route
 
@@ -41,6 +42,7 @@ def call(label, schema, fn):
     except ThreadsNotFound as e:
         return json_response({"error": str(e) or "not found"}, 404)
     except Exception as e:                 # retries exhausted / blocked
+        logging.getLogger(__name__).warning('Threads endpoint %s failed (%s)', label, type(e).__name__)
         return json_response({"error": f"threads {label} failed: {e}"}, 500)
 
 

@@ -69,7 +69,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 import egress
-from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
+from scraper_errors import BadRequest, Blocked, NotFound, Unavailable, UpstreamError
 
 from .queries import QUERIES, variables_for
 from scraper_utils import debug, fanout, sessions
@@ -108,6 +108,18 @@ class ThreadsExecutionError(ThreadsUpstreamError):
 
 class ThreadsBlocked(ThreadsUpstreamError, Blocked):
     """403 / 429, or HTML where JSON was expected — retryable on a new exit."""
+
+
+class ThreadsRateLimited(ThreadsBlocked):
+    """Threads answered that we are over its request limit."""
+
+
+class ThreadsPaused(ThreadsUpstreamError, Unavailable):
+    """We stopped calling Threads for a while; nothing was sent."""
+
+    def __init__(self, seconds, reason):
+        self.retry_after = max(1, int(seconds))
+        super().__init__(f"paused for {self.retry_after} s after refusals; last: {reason}")
 
 
 class ThreadsBadRequest(BadRequest):
@@ -201,6 +213,49 @@ def dump_debug(name, text):
     debug.dump("THREADS_DEBUG_DIR", name, text)
 
 
+# ---- pacing and pause (shared by all threads) ------------------------------------
+_gate_lock = threading.Lock()
+_gate = {"next": 0.0, "until": 0.0, "fails": 0, "pause": 0, "reason": ""}
+
+
+def _check_pause():
+    left = _gate["until"] - time.monotonic()
+    if left > 0:
+        raise ThreadsPaused(left, _gate["reason"])
+
+
+def _wait_turn():
+    """Keep config.MIN_INTERVAL seconds between requests of the whole process."""
+    with _gate_lock:
+        _check_pause()
+        now = time.monotonic()
+        slot = max(now, _gate["next"])
+        _gate["next"] = slot + config.MIN_INTERVAL
+    if slot > now:
+        time.sleep(slot - now)
+        _check_pause()       # a request ahead of us may have been refused
+
+
+def _note_refusal(error):
+    """A rate limit pauses at once, other refusals after PAUSE_AFTER in a row.
+    Each new pause is twice as long, up to PAUSE_MAX; a success resets it."""
+    with _gate_lock:
+        now = time.monotonic()
+        _gate["reason"] = str(error)
+        if _gate["until"] > now:
+            return
+        _gate["fails"] += 1
+        if isinstance(error, ThreadsRateLimited) or _gate["fails"] >= config.PAUSE_AFTER:
+            _gate["pause"] = min(_gate["pause"] * 2 or config.PAUSE_START, config.PAUSE_MAX)
+            _gate["until"] = now + _gate["pause"]
+            print(f"threads: pausing for {_gate['pause']} s: {error}", flush=True)
+
+
+def _note_success():
+    with _gate_lock:
+        _gate.update(fails=0, pause=0)
+
+
 def _retrying(fn, no_retry=()):
     """Run fn() up to config.MAX_RETRIES times. A refusal (ThreadsBlocked)
     moves the thread one fallback step down; other upstream errors rebuild
@@ -212,15 +267,25 @@ def _retrying(fn, no_retry=()):
     last = None
     _local.past_gateway = False       # a new call starts on the thread's own step again
     for attempt in range(1, config.MAX_RETRIES + 1):
+        _wait_turn()
         try:
-            return fn()
+            result = fn()
+            _note_success()
+            return result
         except no_retry:
             raise
+        except ThreadsRateLimited as e:
+            _note_refusal(e)
+            _drop_session()
+            raise                    # retrying a rate limit only extends it
         except ThreadsBlocked as e:
             last = e
+            _note_refusal(e)
             _escalate()
         except ThreadsUpstreamError as e:
             last = e
+            if "returned no data" in str(e):
+                _note_refusal(e)
             if attempt + 1 == config.MAX_RETRIES and _gateway_step(_step()):
                 _local.past_gateway = True
             _drop_session()
@@ -286,7 +351,10 @@ def graphql(name, retry_execution_errors=True, **variables):
             raise ThreadsUpstreamError(f"request failed: {type(e).__name__}: {e}")
         status = resp.status_code
         text = resp.text or ""
-        if status in (401, 403, 429):
+        if status == 429:
+            dump_debug(f"blocked_{name}", text)
+            raise ThreadsRateLimited(f"HTTP 429 on {name}")
+        if status in (401, 403):
             dump_debug(f"blocked_{name}", text)
             raise ThreadsBlocked(f"HTTP {status} on {name}")
         if status >= 500:
@@ -308,7 +376,12 @@ def graphql(name, retry_execution_errors=True, **variables):
             dump_debug(f"error_{name}", text)
             if _is_execution_error(payload.get("errors")):
                 raise ThreadsExecutionError(f"{name} failed upstream (execution error)")
-            raise ThreadsUpstreamError(f"{name} returned no data")
+            errors = [e for e in payload.get("errors") or [] if isinstance(e, dict)]
+            reason = "; ".join(f"{e.get('code')}: {e.get('message')}" for e in errors)[:300] or text[:300]
+            print(f"threads: {name} returned no data: {reason}", flush=True)
+            if "rate limit" in reason.lower() or any(str(e.get("code")) == "1675004" for e in errors):
+                raise ThreadsRateLimited(f"{name} rate limited: {reason}")
+            raise ThreadsUpstreamError(f"{name} returned no data: {reason}")
         return data
 
     return _retrying(once, no_retry=() if retry_execution_errors else (ThreadsExecutionError,))

@@ -14,7 +14,7 @@ from bottle import request, response, route
 
 from schema_fields import load_query
 from threads import discovery, posts, schemas, users
-from threads.fetch import ThreadsBadRequest, ThreadsNotFound, ThreadsUpstreamError
+from threads.fetch import ThreadsBadRequest, ThreadsNotFound, ThreadsPaused, ThreadsUpstreamError
 
 
 def exception_locations(error):
@@ -54,6 +54,9 @@ def call(label, schema, fn):
         return json_response({"error": f"threads rejected the request: {e}"}, 400)
     except ThreadsNotFound as e:
         return json_response({"error": str(e) or "not found"}, 404)
+    except ThreadsPaused as e:
+        response.set_header("Retry-After", str(e.retry_after))
+        return json_response({"error": str(e), "code": "paused", "retry_after": e.retry_after}, 503)
     except ThreadsUpstreamError as e:
         no_data = "returned no data" in str(e)
         code = "upstream_no_data" if no_data else "upstream_error"

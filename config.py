@@ -19,6 +19,13 @@ PORT = int(os.environ.get("PORT", "8000"))
 MAX_RETRIES = 3
 RETRY_BACKOFF = 2          # seconds, multiplied by the attempt number
 
+# Pacing: seconds between any two requests to threads.com.
+MIN_INTERVAL = float(os.environ.get("THREADS_MIN_INTERVAL", "5"))
+# After refusals, stop calling threads.com: 15 min, then 30, then 60.
+PAUSE_AFTER = 3
+PAUSE_START = 900
+PAUSE_MAX = 3600
+
 THREADS_PROXY = os.environ.get("THREADS_PROXY") or None
 
 # No automatic fallback exit here: a blocked request is simply retried.
